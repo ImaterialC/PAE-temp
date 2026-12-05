@@ -644,6 +644,29 @@ def load_user_aliases(path: Path | str | None = None) -> tuple[dict[str, Any], s
         return payload, None
 
 
+def ensure_user_aliases_template(
+    path: Path | str | None = None,
+) -> tuple[Path, bool, str | None]:
+    """Create a clean schema_version=1 user_aliases.json if missing; never overwrite existing files.
+
+    Returns ``(target_path, created, warning)`` where ``warning`` is non-None when
+    an existing file is malformed or cannot be validated.
+    """
+    target = Path(path) if path is not None else _default_user_aliases_path()
+    with _user_alias_transaction_lock(target):
+        if not target.exists():
+            template = {
+                "schema_version": SCHEMA_VERSION,
+                "characters": {},
+                "variants": {},
+                "features": {},
+            }
+            _write_json_atomic(target, template)
+            return target, True, None
+        _payload, warning = _read_user_aliases_with_status(target)
+        return target, False, warning
+
+
 def _backup_corrupt_user_file(path: Path) -> Path | None:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup = path.with_name(f"{path.name}.corrupt.{timestamp}.bak")
@@ -1655,6 +1678,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "UnitAliasRecord",
     "delete_user_alias_character",
+    "ensure_user_aliases_template",
     "kana_to_romaji",
     "load_units_from_mdb",
     "load_units_from_sqlite",

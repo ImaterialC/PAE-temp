@@ -29,10 +29,22 @@ Module: `src/preset_store.py`.
 - Maximum 100 recipes; names are 1–60 characters; filter expressions are validated and bounded to 512 characters.
 - Ordinary recipes retain CDN Path (`*`, `a/`, `v/`, `b/`, `s/`, `v/|b/|s/`, `m/`; legacy presets without the field default to `*`, and invalid values are rejected), Manifest Filter, AssetBundle Filter, File Filter, Except, literal mode, content profile, strict-unindexed behavior, existing-file mode, master conversion switch, and each per-type conversion switch.
 - Delta recipes retain `preset_kind=delta`, `delta_scope=all|event|unit`, and `delta_include_media`.
-- Save/reload/delete operations have unit tests. Deleting a recipe must not alter active filter fields or built-in presets.
-- Save/delete read-modify-write transactions are serialized across independent application processes by a persistent sibling `user_presets.json.lock` file (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX), in addition to the in-process re-entrant lock. The lock is held across duplicate-name/capacity checks and atomic replacement; keep the lock file persistent rather than unlinking it.
-- Delta is the first row in the preset tree. Double-clicking an ordinary Quick Target Preset or saved download recipe verifies/restores filters only; users explicitly run **Preview Targets** and **Start Download**. **Run Delta Update** runs the live CDN/Master DB comparison, translation export, and review/confirmation flow.
+- CDB recipes retain `preset_kind=cdb`, `target_family=cdb`, and typed optional read-only C1/C2 fields (`cdb_decode_sqlite`, `cdb_export_nonstory`, `cdb_export_categories`, `cdb_export_format`, `cdb_skip_signature`, `cdb_cert_path`, `cdb_tally_path`, `cdb_output_sqlite_path`, `cdb_export_dir`).
+- Corrupt `user_presets.json` degrades read-only to `[]` on `load_user_presets()`, while `save_user_preset()` and `delete_user_preset()` preserve a `.corrupt.<timestamp>.bak` backup and raise `PresetStoreError` (`ValueError`) rather than overwriting corrupt data.
+- Save/delete read-modify-write transactions are serialized across independent application processes by a persistent sibling `user_presets.json.lock` file (`msvcrt.locking` on Windows with a bounded `5.0s` default timeout raising `TimeoutError`, `fcntl.flock` with `LOCK_NB` + bounded timeout on POSIX), in addition to the in-process re-entrant lock. The lock is held across duplicate-name/capacity checks and atomic replacement; keep the lock file persistent rather than unlinking it.
+- Delta is the first row in the preset tree, and Master Data (CDB) is highlighted separately from Common presets. Double-clicking an ordinary Quick Target Preset or saved download recipe verifies/restores filters only; users explicitly run **Preview Targets** and **Start Download**. **Run Delta Update** in the dedicated Delta panel runs the live CDN/Master DB comparison, translation export, and review/confirmation flow.
 - The preset tooltip resolves against the combined `_preset_entries` list, not the built-in `PRESETS` array.
+
+---
+
+## Context-aware Download capability panels, Metadata footer, and Options menu
+
+Modules: `src/preset_capabilities.py`, `src/ui/download_right_panel.py`, `src/ui/metadata_footer.py`, `src/gui.py`.
+
+- **Capability resolution (`src/preset_capabilities.py`):** `resolve_preset_capability()` maps presets and CDN roots into immutable `CapabilityProfile` values (`DELTA`, `CDB`, `ASSET_BUNDLE`, `SOUND`, `MOVIE`, `CUSTOM`) strictly from typed fields (`preset_type`, `preset_kind`, `target_family`, `cdn_path_filter`/`cdn`), never from display labels or regex heuristics.
+- **Stacked right-hand panels (`src/ui/download_right_panel.py`):** The Download right pane stacks dedicated `delta`, `cdb` (Stage A locked targets + read-only Phase C1/C2 inspect/export controls), and `standard` (`ASSET_BUNDLE`, `SOUND`, `MOVIE`, `CUSTOM`) panels in one grid cell via `grid()` / `grid_remove()`. Non-leakage sanitizers (`sanitize_filters_for_capability`, `sanitize_settings_for_capability`) ensure hidden Unity filters and conversion switches cannot leak into `DELTA`, `CDB`, `SOUND`, or `MOVIE` runs, and `.cdb`/`.sig` remain rejected by `build_exact_target_filters`.
+- **Metadata footer & Alias banner (`src/ui/metadata_footer.py`, `src/gui.py`):** Collapses the 5 Metadata export buttons into a single `ttk.Menubutton` (`Export... ▾`) in a weighted 3-column grid footer alongside `Find Supporting CDN Assets...` and `Cross-check DB ↔ Unity Text`. Alias resolution notes render in a dedicated `ttk.Label` banner outside `metadata_tree` so `iid=str(index)` stays strictly aligned with `_metadata_results`.
+- **Top `Options` menu:** Adds `Edit User Aliases (user_aliases.json)...` (creates a clean `schema_version: 1` template when missing and never overwrites malformed JSON), `Open Alias Folder...`, and `Reload Aliases` (clears `MetadataCatalog` alias caches and reloads `user_aliases.json` cleanly without restart).
 
 ---
 

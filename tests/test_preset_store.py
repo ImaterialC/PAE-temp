@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from src.preset_capabilities import CDB_MANIFEST_FILTER
 from src.preset_store import (
+    PresetStoreError,
     _preset_transaction_lock,
     delete_user_preset,
     load_user_presets,
@@ -18,6 +20,12 @@ def _signal_when_preset_lock_acquired(path, started, acquired) -> None:
     started.set()
     with _preset_transaction_lock(Path(path)):
         acquired.set()
+
+
+def _hold_preset_lock_until_stopped(path, acquired, release_event) -> None:
+    with _preset_transaction_lock(Path(path), timeout=5.0):
+        acquired.set()
+        release_event.wait(timeout=5.0)
 
 
 class UserPresetStoreTests(unittest.TestCase):
@@ -162,6 +170,145 @@ class UserPresetStoreTests(unittest.TestCase):
             process.join(timeout=5)
             self.assertFalse(process.is_alive(), "The lock worker failed to exit.")
             self.assertEqual(process.exitcode, 0)
+
+    def test_golden_1_0_98_user_presets_fixture_loads_with_safe_defaults(self) -> None:
+        fixture_1098 = [
+            {
+                "id": "b1f62e34a8d94b7183c542e89d103c77",
+                "name": "Story Event Text (1.0.98)",
+                "desc": "Legacy 1.0.98 saved download recipe.",
+                "cdn": "SAVED",
+                "preset_type": "custom",
+                "preset_kind": "download",
+                "delta_scope": "all",
+                "delta_include_media": False,
+                "cdn_path_filter": "a/",
+                "manifest_filter": "story|hatsune",
+                "assetbundle_filter": "storydata",
+                "file_filter": "",
+                "except_filter": "dummy",
+                "literal": False,
+                "asset_content_profile": "text_story",
+                "skip_unindexed_content_bundles": False,
+                "download_mode": "skip",
+                "enable_convert": True,
+                "convert_images": False,
+                "convert_text": True,
+                "convert_storydata": True,
+                "convert_spine": False,
+                "convert_audio": False,
+                "convert_video": False,
+                "created_at": "2026-12-04T12:00:00+00:00",
+            },
+            {
+                "id": "c2a19044d7e3461a9b80d29110ef5512",
+                "name": "Legacy Pre-CDN-Root",
+                "manifest_filter": "bg",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "user_presets.json"
+            path.write_text(json.dumps(fixture_1098, indent=2), encoding="utf-8")
+
+            loaded = load_user_presets(path)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0]["name"], "Story Event Text (1.0.98)")
+            self.assertEqual(loaded[0]["preset_kind"], "download")
+            self.assertEqual(loaded[0]["cdn_path_filter"], "a/")
+            self.assertFalse(loaded[0]["cdb_decode_sqlite"])
+            self.assertFalse(loaded[0]["cdb_export_nonstory"])
+            self.assertFalse(loaded[0]["cdb_overwrite"])
+            self.assertEqual(
+                loaded[0]["cdb_export_categories"],
+                ["homescreen", "guildhouse", "skill", "monster"],
+            )
+            self.assertEqual(loaded[0]["cdb_export_format"], "csv")
+            self.assertEqual(loaded[1]["cdn_path_filter"], "*")
+
+    def test_saved_cdb_recipe_round_trip_preserves_all_cdb_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "user_presets.json"
+            saved = save_user_preset(
+                "0003 CDB Non-Story Export",
+                {
+                    "preset_kind": "cdb",
+                    "cdn_path_filter": "a/",
+                    "manifest_filter": CDB_MANIFEST_FILTER,
+                    "assetbundle_filter": r"^masterdata_master_.*\.cdb(?:\.sig)?$",
+                    "cdb_decode_sqlite": True,
+                    "cdb_export_nonstory": True,
+                    "cdb_export_categories": ["homescreen", "skill"],
+                    "cdb_export_format": "tsv",
+                    "cdb_skip_signature": True,
+                    "cdb_overwrite": True,
+                    "cdb_cert_path": "",
+                    "cdb_tally_path": "",
+                    "cdb_output_sqlite_path": "out/master_0003.sqlite",
+                    "cdb_export_dir": "out/cdb_tsv",
+                },
+                path,
+            )
+            loaded = load_user_presets(path)
+            self.assertEqual(len(loaded), 1)
+            item = loaded[0]
+            self.assertEqual(item["id"], saved["id"])
+            self.assertEqual(item["preset_kind"], "cdb")
+            self.assertEqual(item["target_family"], "cdb")
+            self.assertTrue(item["cdb_decode_sqlite"])
+            self.assertTrue(item["cdb_export_nonstory"])
+            self.assertEqual(item["cdb_export_categories"], ["homescreen", "skill"])
+            self.assertEqual(item["cdb_export_format"], "tsv")
+            self.assertTrue(item["cdb_skip_signature"])
+            self.assertTrue(item["cdb_overwrite"])
+            self.assertEqual(item["cdb_output_sqlite_path"], "out/master_0003.sqlite")
+            self.assertEqual(item["cdb_export_dir"], "out/cdb_tsv")
+
+    def test_corrupt_user_presets_degrades_readonly_and_backs_up_without_overwriting(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "user_presets.json"
+            corrupt_bytes = b"{not valid json!!!"
+            path.write_bytes(corrupt_bytes)
+
+            self.assertEqual(load_user_presets(path), [])
+            self.assertEqual(path.read_bytes(), corrupt_bytes)
+
+            with self.assertRaises(PresetStoreError):
+                save_user_preset("New Recipe", {"manifest_filter": "story"}, path)
+            self.assertEqual(path.read_bytes(), corrupt_bytes)
+            backups = list(Path(temp).glob("user_presets.json.corrupt.*.bak"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), corrupt_bytes)
+
+            with self.assertRaises(PresetStoreError):
+                delete_user_preset("any-id", path)
+            self.assertEqual(path.read_bytes(), corrupt_bytes)
+            backups_after = list(Path(temp).glob("user_presets.json.corrupt.*.bak"))
+            self.assertEqual(len(backups_after), 2)
+
+    def test_preset_transaction_lock_raises_timeout_on_contention(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "presets.json"
+            acquired = context.Event()
+            release_event = context.Event()
+            holder = context.Process(
+                target=_hold_preset_lock_until_stopped,
+                args=(str(path), acquired, release_event),
+            )
+            holder.start()
+            try:
+                self.assertTrue(
+                    acquired.wait(timeout=5),
+                    "Lock holder process did not acquire lock in time.",
+                )
+                with self.assertRaises(TimeoutError):
+                    with _preset_transaction_lock(path, timeout=0.15):
+                        pass
+            finally:
+                release_event.set()
+                holder.join(timeout=5)
+                self.assertFalse(holder.is_alive())
+                self.assertEqual(holder.exitcode, 0)
 
 
 if __name__ == "__main__":
